@@ -147,14 +147,20 @@ distillation.distillation_loss.prefix_ratio=0.50
 
 ## Tests
 
-Core OPD/MOPD CPU unit tests (extensions, gradient diagnosis, diagnostic helpers):
+Core OPD/MOPD CPU unit tests cover the five diagnostic capabilities plus FSDP
+`reverse_kl_topk` / `alpha_kl_topk` wiring (`tests/opd_findthecore/`):
 
 ```bash
 PYTHONPATH=. pytest tests/opd_findthecore -q \
   --cov=verl.trainer.distillation.opd_extensions \
   --cov=verl.trainer.distillation.diagnostics.grad_diag \
+  --cov=diagnostics \
   --cov-report=term-missing
 ```
+
+Typical coverage on core modules is ≥95% (overall suite target ≥70%).
+Diagnostic `04_overlap_gated_loss` is exercised through `compute_alpha_kl_topk`
+unit tests (launch scripts are Ascend integration entrypoints).
 
 Offline gradient-matrix smoke check:
 

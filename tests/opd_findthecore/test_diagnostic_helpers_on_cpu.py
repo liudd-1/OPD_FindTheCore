@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
+import pytest
 import torch
 import torch.nn as nn
 
@@ -162,13 +163,17 @@ class _ToyCausalLM(nn.Module):
         return SimpleNamespace(logits=logits)
 
     @torch.no_grad()
-    def generate(self, input_ids=None, max_new_tokens=4, **kwargs):
+    def generate(self, input_ids=None, max_new_tokens=4, return_dict_in_generate=False, output_scores=False, **kwargs):
         assert input_ids is not None
         out = input_ids
+        scores = []
         for _ in range(max_new_tokens):
             logits = self.forward(out).logits[:, -1]
             nxt = logits.argmax(dim=-1, keepdim=True).clamp(0, self.emb.num_embeddings - 1)
+            scores.append(logits)
             out = torch.cat([out, nxt], dim=-1)
+        if return_dict_in_generate:
+            return SimpleNamespace(sequences=out, scores=scores)
         return out
 
 
@@ -247,3 +252,242 @@ def test_prefix_rollout_returns_prompt_and_full():
     prompt_ids, full = ptj.rollout(student, tokenizer, "hi", max_new_tokens=3, temperature=1.0, device="cpu")
     assert prompt_ids.shape[-1] == 4
     assert full.shape[-1] == 7
+
+
+def test_token_vis_score_rollout_with_toy_models():
+    torch.manual_seed(1)
+    student = _ToyCausalLM()
+    teacher = _ToyCausalLM()
+    tokenizer = _ToyTokenizer()
+    tokens, kl, entropy, ids = tv.score_rollout(
+        student, teacher, tokenizer, "solve x", max_new_tokens=5, temperature=1.0, device="cpu"
+    )
+    assert len(tokens) == 5
+    assert kl.shape == (5,)
+    assert entropy.shape == (5,)
+    assert len(ids) == 5
+
+
+def test_token_vis_score_rollout_empty_response_raises():
+    class _EmptyGen(_ToyCausalLM):
+        def generate(self, input_ids=None, max_new_tokens=4, return_dict_in_generate=False, **kwargs):
+            if return_dict_in_generate:
+                return SimpleNamespace(sequences=input_ids, scores=[])
+            return input_ids
+
+    with pytest.raises(RuntimeError, match="empty response"):
+        tv.score_rollout(_EmptyGen(), _ToyCausalLM(), _ToyTokenizer(), "x", 4, 1.0, "cpu")
+
+
+def test_natural_reward_generate_and_score_with_toy_model():
+    torch.manual_seed(2)
+    model = _ToyCausalLM()
+    tokenizer = _ToyTokenizer()
+    text, reward, n_tok = nrd.generate_and_score(model, tokenizer, "prompt", max_new_tokens=4, temperature=1.0, device="cpu")
+    assert isinstance(text, str)
+    assert n_tok == 4
+    assert isinstance(reward, float)
+
+
+def test_grad_diag_hook_offline_summary(tmp_path: Path):
+    import importlib.util
+
+    path = ROOT / "diagnostics" / "05_mopd_grad_diag" / "grad_diag_hook.py"
+    spec = importlib.util.spec_from_file_location("grad_diag_hook_ut", path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    gd = mod._load_grad_diag()
+    torch.manual_seed(0)
+    model = mod.Tiny(n=32)
+    x = torch.randn(4, 32)
+    domain_losses = {}
+    for i, d in enumerate(("math", "code", "if", "science")):
+        y = model(x + 0.01 * i)
+        domain_losses[d] = {"kl": (y**2).mean(), "policy": (y.tanh() ** 2).mean()}
+    diag = gd.MOPDGradientDiagnoser(every=1, output_dir=tmp_path)
+    summary = diag.run(step=3, model=model, domain_losses=domain_losses)
+    assert summary is not None
+    assert len(summary["names"]) == 8
+
+
+def test_token_vis_main_smoke(tmp_path: Path, monkeypatch):
+    student = _ToyCausalLM()
+    teacher = _ToyCausalLM()
+    tokenizer = _ToyTokenizer()
+
+    class _AM:
+        @staticmethod
+        def from_pretrained(*a, **k):
+            return student if "1.7" in str(a[0]) or a[0].endswith("1.7B") else teacher
+
+    class _AT:
+        @staticmethod
+        def from_pretrained(*a, **k):
+            return tokenizer
+
+    monkeypatch.setattr(tv, "AutoModelForCausalLM", _AM)
+    monkeypatch.setattr(tv, "AutoTokenizer", _AT)
+    monkeypatch.setattr(
+        tv.plt,
+        "subplots",
+        lambda *a, **k: (
+            SimpleNamespace(tight_layout=lambda: None, savefig=lambda *a, **k: Path(a[0]).write_bytes(b"x")),
+            SimpleNamespace(
+                plot=lambda *a, **k: None,
+                scatter=lambda *a, **k: None,
+                annotate=lambda *a, **k: None,
+                set_xlabel=lambda *a, **k: None,
+                set_ylabel=lambda *a, **k: None,
+                set_title=lambda *a, **k: None,
+                twinx=lambda: SimpleNamespace(
+                    plot=lambda *a, **k: None,
+                    set_ylabel=lambda *a, **k: None,
+                    get_legend_handles_labels=lambda: ([], []),
+                ),
+                legend=lambda *a, **k: None,
+                get_legend_handles_labels=lambda: ([], []),
+            ),
+        ),
+    )
+    monkeypatch.setattr(tv.plt, "close", lambda *a, **k: None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "token_vis.py",
+            "--student-model",
+            "Qwen/Qwen3-1.7B",
+            "--teacher-model",
+            "Qwen/Qwen3-8B",
+            "--max-new-tokens",
+            "4",
+            "--device",
+            "cpu",
+            "--dtype",
+            "float32",
+            "--output-dir",
+            str(tmp_path),
+        ],
+    )
+    tv.main()
+    assert (tmp_path / "top_kl_tokens.json").exists()
+
+
+def test_natural_reward_main_smoke(tmp_path: Path, monkeypatch):
+    model = _ToyCausalLM()
+    tokenizer = _ToyTokenizer()
+    parquet = tmp_path / "train.parquet"
+    pd.DataFrame({"prompt": ["q1", "q2"]}).to_parquet(parquet)
+
+    class _AM:
+        @staticmethod
+        def from_pretrained(*a, **k):
+            return model
+
+    class _AT:
+        @staticmethod
+        def from_pretrained(*a, **k):
+            return tokenizer
+
+    monkeypatch.setattr(nrd, "AutoModelForCausalLM", _AM)
+    monkeypatch.setattr(nrd, "AutoTokenizer", _AT)
+    monkeypatch.setattr(nrd, "plot_stats", lambda diffs, out_dir: Path(out_dir).mkdir(parents=True, exist_ok=True))
+    # Avoid fragile numpy percentile path under dual-imported numpy in this CI image.
+    monkeypatch.setattr(nrd.np, "percentile", lambda arr, q: float(sorted(arr)[0 if q <= 50 else -1]))
+    monkeypatch.setattr(nrd.np, "median", lambda arr: float(sorted(arr)[len(arr) // 2]))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "natural_reward_diff.py",
+            "--train-file",
+            str(parquet),
+            "--num-prompts",
+            "2",
+            "--max-new-tokens",
+            "3",
+            "--device",
+            "cpu",
+            "--dtype",
+            "float32",
+            "--output-dir",
+            str(tmp_path / "out"),
+        ],
+    )
+    nrd.main()
+    assert (tmp_path / "out" / "summary.json").exists()
+    assert (tmp_path / "out" / "per_prompt.json").exists()
+
+
+def test_prefix_main_smoke(tmp_path: Path, monkeypatch):
+    student = _ToyCausalLM()
+    teacher = _ToyCausalLM()
+    tokenizer = _ToyTokenizer()
+
+    class _AM:
+        @staticmethod
+        def from_pretrained(*a, **k):
+            return student if "1.7" in str(a[0]) else teacher
+
+        def to(self, *a, **k):
+            return self
+
+        def eval(self):
+            return self
+
+    # from_pretrained returns modules that already support .to().eval() via nn.Module
+    class _Loader:
+        @staticmethod
+        def from_pretrained(*a, **k):
+            m = student if "1.7" in str(a[0]) else teacher
+            return m
+
+    class _AT:
+        @staticmethod
+        def from_pretrained(*a, **k):
+            return tokenizer
+
+    monkeypatch.setattr(ptj, "AutoModelForCausalLM", _Loader)
+    monkeypatch.setattr(ptj, "AutoTokenizer", _AT)
+    monkeypatch.setattr(ptj, "plot_case", lambda result, out_path: Path(out_path).write_bytes(b"x"))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "prefix_truncation_js.py",
+            "--student-model",
+            "Qwen/Qwen3-1.7B",
+            "--teacher-model",
+            "Qwen/Qwen3-8B",
+            "--max-new-tokens",
+            "4",
+            "--topk",
+            "8",
+            "--device",
+            "cpu",
+            "--dtype",
+            "float32",
+            "--output-dir",
+            str(tmp_path),
+        ],
+    )
+    ptj.main()
+    assert (tmp_path / "summary.json").exists()
+
+
+def test_grad_diag_hook_main(tmp_path: Path, monkeypatch, capsys):
+    import importlib.util
+
+    path = ROOT / "diagnostics" / "05_mopd_grad_diag" / "grad_diag_hook.py"
+    spec = importlib.util.spec_from_file_location("grad_diag_hook_main_ut", path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["grad_diag_hook.py", "--step", "2", "--output-dir", str(tmp_path), "--seed", "0"],
+    )
+    mod.main()
+    assert any(tmp_path.glob("grad_diag_step_*.json"))
