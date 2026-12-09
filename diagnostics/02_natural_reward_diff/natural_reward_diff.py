@@ -23,11 +23,11 @@ def extract_prompts(df: pd.DataFrame, limit: int) -> list[str]:
                 obj = json.loads(raw)
             except json.JSONDecodeError:
                 prompts.append(raw)
-                continue
-            if isinstance(obj, list) and obj and isinstance(obj[0], dict):
-                prompts.append(obj[0].get("content", str(obj)))
             else:
-                prompts.append(str(obj))
+                if isinstance(obj, list) and obj and isinstance(obj[0], dict):
+                    prompts.append(obj[0].get("content", str(obj)))
+                else:
+                    prompts.append(str(obj))
         else:
             prompts.append(str(raw))
         if len(prompts) >= limit:

@@ -147,8 +147,13 @@ distillation.distillation_loss.prefix_ratio=0.50
 
 ## Tests
 
+Core OPD/MOPD CPU unit tests (extensions, gradient diagnosis, diagnostic helpers):
+
 ```bash
-pytest tests/opd_findthecore -q
+PYTHONPATH=. pytest tests/opd_findthecore -q \
+  --cov=verl.trainer.distillation.opd_extensions \
+  --cov=verl.trainer.distillation.diagnostics.grad_diag \
+  --cov-report=term-missing
 ```
 
 Offline gradient-matrix smoke check:
