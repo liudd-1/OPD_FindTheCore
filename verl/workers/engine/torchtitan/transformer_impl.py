@@ -896,7 +896,7 @@ class TorchTitanEngineWithLMHead(TorchTitanEngine):
             if calculate_entropy:
                 entropy = torch.nested.nested_tensor_from_jagged(entropy_rmpad, cu_seqlens)
         else:
-            logits.div_(temperature)
+            logits = logits / temperature
             if calculate_entropy:
                 if not self.engine_config.entropy_checkpointing:
                     entropy = verl_F.entropy_from_logits(logits)
