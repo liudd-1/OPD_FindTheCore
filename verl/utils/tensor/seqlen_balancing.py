@@ -376,7 +376,7 @@ def rearrange_micro_batches(
     input_ids = batch["input_ids"]
     if input_ids.is_nested:
         seq_len_effective: torch.Tensor = input_ids.offsets().diff()
-        max_seq_len = max(seq_len_effective)
+        max_seq_len = int(seq_len_effective.max().item())
     else:
         max_seq_len = batch["attention_mask"].shape[-1]
         seq_len_effective: torch.Tensor = batch["attention_mask"].sum(dim=1)

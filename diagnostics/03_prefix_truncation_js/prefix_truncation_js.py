@@ -30,6 +30,7 @@ def rollout(student, tokenizer, prompt, max_new_tokens, temperature, device):
     return inputs["input_ids"], out
 
 
+@torch.no_grad()
 def analyze_one(student, teacher, tokenizer, prompt, prefix_ratio, topk, max_new_tokens, temperature, device):
     prompt_ids, full = rollout(student, tokenizer, prompt, max_new_tokens, temperature, device)
     prompt_len = prompt_ids.shape[-1]
